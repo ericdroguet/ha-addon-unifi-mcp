@@ -157,6 +157,77 @@ def network_history_summary(hours:int=24)->dict:
     except Exception as exc:
         return {'error':'History query failed: '+type(exc).__name__}
 
+
+# Administrative previews use official GET data only. The legacy transport
+# is deliberately not attached; no MCP call can authorize a live write.
+from admin import Admin
+from history import valid_id
+admin=None
+admin_error=None
+
+def radio_preview_reader(device_id):
+    detail=network_device_details(device_id)
+    if detail.get('error') or detail.get('id')!=device_id or detail.get('state')!='ONLINE':
+        raise ValueError('Device unavailable or identity mismatch')
+    features=detail.get('features',{})
+    if not isinstance(features,dict) or 'accessPoint' not in features:
+        raise ValueError('Not an access point')
+    radios=detail.get('interfaces',{}).get('radios')
+    if not isinstance(radios,list) or not radios:
+        raise ValueError('No verified radio data')
+    bands={2.4:'ng',5:'na',6:'6e'}
+    output=[]
+    for radio in radios:
+        if radio.get('frequencyGHz') not in bands:
+            raise ValueError('Unknown radio band')
+        power=radio.get('txPowerMode')
+        if not isinstance(power,str):
+            raise ValueError('Unknown radio power')
+        output.append(dict(radio=bands[radio['frequencyGHz']],channel=radio.get('channel'),ht=radio.get('channelWidthMHz'),tx_power_mode=power.lower(),source=radio))
+    return output
+
+if site_verified:
+    try:
+        # Explicit, locally configured device allowlist, empty by default.
+        allowed=cfg.get('admin_preview_devices','').split(',')
+        allowed=[x.strip() for x in allowed if x.strip()]
+        if any(not valid_id(x) for x in allowed):
+            raise ValueError('Invalid preview allowlist')
+        admin=Admin('/data/unifi_admin.sqlite3',cfg['site_id'],allowed,radio_preview_reader)
+    except Exception as exc:
+        admin_error=type(exc).__name__
+
+@mcp.tool()
+def network_admin_status()->dict:
+    """Read administration capability. No writes or approval actions."""
+    return dict(preview_available=admin is not None,allowed_devices=sorted(admin.allowed) if admin else [],live_writes_enabled=False,approval_required=True,error=admin_error)
+
+@mcp.tool()
+def network_admin_prepare_radio(device_id:str,band:str,channel:int|None=None,width:int|None=None,power:str|None=None)->dict:
+    """Create a local advisory preview only. Never applies or authorizes changes."""
+    if admin is None:
+        return {'error':'Administration preview unavailable'}
+    try:
+        result=admin.prepare(device_id,band,channel,width,power)
+        return dict(result,advisory_only=True,live_writes_enabled=False)
+    except (ValueError,PermissionError) as exc:
+        return {'error':str(exc)}
+    except Exception as exc:
+        return {'error':'Preview failed: '+type(exc).__name__}
+
+@mcp.tool()
+def network_admin_plan_status(approval_id:str)->dict:
+    """Read previously saved advisory preview, expiration and state."""
+    if admin is None:
+        return {'error':'Administration preview unavailable'}
+    try:
+        return dict(admin.status(approval_id),advisory_only=True)
+    except (ValueError,PermissionError) as exc:
+        return {'error':str(exc)}
+    except Exception as exc:
+        return {'error':'Plan lookup failed: '+type(exc).__name__}
+
+
 try:
     result=protect_application_info()
     print('Protect diagnostic: '+result.get('error','API OK'),flush=True)
