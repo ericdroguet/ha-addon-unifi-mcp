@@ -1,10 +1,12 @@
 name: UniFi MCP
 slug: unifi_mcp
-version: '0.3.1'
-description: UniFi Network MCP with local read-only telemetry
+version: '0.5.0'
+description: UniFi Network MCP with telemetry and opt-in radio administration
 arch: [aarch64, amd64]
 startup: application
 boot: manual
+map:
+  - ssl:ro
 ports:
   8765/tcp: null
 options:
@@ -17,6 +19,14 @@ options:
   openai_api_key: ''
   history_enabled: true
   admin_preview_devices: ''
+  local_host: ''
+  local_site: ''
+  local_site_id: ''
+  local_api_key: ''
+  local_device_map: '{}'
+  local_ca_file: ''
+  local_write_enabled: false
+  local_approval_id: ''
 schema:
   api_key: password
   base_url: str
@@ -27,3 +37,11 @@ schema:
   openai_api_key: password
   history_enabled: bool
   admin_preview_devices: str
+  local_host: str
+  local_site: str
+  local_site_id: str
+  local_api_key: password
+  local_device_map: str
+  local_ca_file: str
+  local_write_enabled: bool
+  local_approval_id: str
