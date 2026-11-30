@@ -6,6 +6,7 @@ from starlette.responses import PlainTextResponse
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 import uvicorn
+from history import History
 
 cfg=json.load(open('/data/options.json'))
 if cfg['base_url'].rstrip('/')!='https://api.ui.com':
@@ -20,13 +21,22 @@ prefix='https://api.ui.com/v1/connector/consoles/'+quote(cfg['console_id'],safe=
 logging.getLogger('httpx').setLevel(logging.WARNING)
 lock=threading.Lock()
 last_request=0.0
+cooldown_until=0.0
 protect_prefix=prefix.replace('/network/integration/v1','/protect/integration/v1')
 def read(path, protect=False):
-    global last_request
+    global last_request, cooldown_until
     with lock:
+        if time.monotonic()<cooldown_until:
+            return {'error':'UniFi API cooldown active'}
         time.sleep(max(0, 1.0-(time.monotonic()-last_request)))
         last_request=time.monotonic()
-        return request(path, protect)
+        try:
+            result=request(path, protect)
+        except (httpx.HTTPError, ValueError):
+            return {'error':'UniFi request failed'}
+        if result.get('error')=='UniFi HTTP 429':
+            cooldown_until=time.monotonic()+300
+        return result
 def request(path, protect=False):
     with httpx.Client(timeout=15,follow_redirects=False,trust_env=False) as client:
         response=client.get((protect_prefix if protect else prefix)+path,headers={'X-API-KEY':cfg['api_key'],'Accept':'application/json'})
@@ -102,9 +112,51 @@ def diagnose():
                 print(label+': '+result['error'],flush=True)
             else:
                 print(label+': '+str(result.get('totalCount',len(result.get('data',[]))))+' (reported total or first page)',flush=True)
+        return True
     except Exception as exc:
         print('UniFi diagnostic failed: '+type(exc).__name__,flush=True)
-diagnose()
+site_verified=diagnose() is True
+history=None
+history_state={'enabled':False,'last_attempt':None,'last_success':None,'last_error':None}
+if cfg.get('history_enabled',True) and site_verified:
+    try:
+        history=History('/data/unifi_history.sqlite3',network_devices,network_clients,network_device_statistics,network_device_details)
+        history_state['enabled']=True
+    except Exception as exc:
+        history_state['last_error']=type(exc).__name__
+        print('History unavailable: '+type(exc).__name__,flush=True)
+
+def history_worker():
+    while True:
+        start=time.monotonic()
+        history_state['last_attempt']=int(time.time())
+        try:
+            result=history.collect()
+            if 'error' in result:
+                history_state['last_error']=result['error']
+            else:
+                history_state['last_success']=result['timestamp']
+                history_state['last_error']=None if not result['errors'] else 'Partial collection'
+        except Exception as exc:
+            history_state['last_error']=type(exc).__name__
+            print('History collection failed: '+type(exc).__name__,flush=True)
+        time.sleep(max(60,300-(time.monotonic()-start)))
+
+@mcp.tool()
+def network_history_status()->dict:
+    """Report local collection status; no live UniFi request and no network writes."""
+    return dict(history_state,interval_seconds=300,retention_days=90,site_verified=site_verified,network_writes_enabled=False)
+
+@mcp.tool()
+def network_history_summary(hours:int=24)->dict:
+    """Analyze locally sampled Wi-Fi retries and observed AP transitions for 1 to 168 hours. No network writes."""
+    if history is None:
+        return {'error':'History unavailable',**network_history_status()}
+    try:
+        return history.summary(hours)
+    except Exception as exc:
+        return {'error':'History query failed: '+type(exc).__name__}
+
 try:
     result=protect_application_info()
     print('Protect diagnostic: '+result.get('error','API OK'),flush=True)
@@ -133,4 +185,6 @@ def tunnel_worker():
             print('Tunnel launch failed: '+type(exc).__name__,flush=True)
         time.sleep(30)
 threading.Thread(target=tunnel_worker,daemon=True).start()
+if history is not None:
+    threading.Thread(target=history_worker,daemon=True,name='unifi-history').start()
 uvicorn.run(app,host='0.0.0.0',port=8765,access_log=False)
