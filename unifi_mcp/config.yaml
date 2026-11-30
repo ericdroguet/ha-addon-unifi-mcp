@@ -1,0 +1,21 @@
+name: UniFi MCP
+slug: unifi_mcp
+version: '0.1.0'
+description: Local read-only UniFi Network MCP prototype
+arch: [aarch64, amd64]
+startup: application
+boot: manual
+ports:
+  8765/tcp: null
+options:
+  api_key: ''
+  base_url: 'https://api.ui.com'
+  console_id: ''
+  site_id: ''
+  mcp_token: ''
+schema:
+  api_key: password
+  base_url: str
+  console_id: str
+  site_id: str
+  mcp_token: password
