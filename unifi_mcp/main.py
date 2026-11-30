@@ -1,4 +1,4 @@
-import json, re, secrets
+import json, re, secrets, threading, time, logging
 from urllib.parse import quote
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -17,9 +17,19 @@ if not cfg['api_key'] or len(cfg['mcp_token'])<32:
     raise ValueError('Configure API key and a random MCP token of at least 32 characters')
 mcp=FastMCP('UniFi read-only',host='0.0.0.0',port=8765,stateless_http=True,json_response=True)
 prefix='https://api.ui.com/v1/connector/consoles/'+quote(cfg['console_id'],safe='')+'/network/integration/v1'
-def read(path):
+logging.getLogger('httpx').setLevel(logging.WARNING)
+lock=threading.Lock()
+last_request=0.0
+protect_prefix=prefix.replace('/network/integration/v1','/protect/integration/v1')
+def read(path, protect=False):
+    global last_request
+    with lock:
+        time.sleep(max(0, 1.0-(time.monotonic()-last_request)))
+        last_request=time.monotonic()
+        return request(path, protect)
+def request(path, protect=False):
     with httpx.Client(timeout=15,follow_redirects=False,trust_env=False) as client:
-        response=client.get(prefix+path,headers={'X-API-KEY':cfg['api_key'],'Accept':'application/json'})
+        response=client.get((protect_prefix if protect else prefix)+path,headers={'X-API-KEY':cfg['api_key'],'Accept':'application/json'})
         if response.status_code!=200:
             return {'error':'UniFi HTTP '+str(response.status_code)}
         return response.json()
@@ -35,6 +45,33 @@ def network_devices()->dict:
 def network_clients()->dict:
     """Read first page of clients for the configured site."""
     return read('/sites/'+cfg['site_id']+'/clients?limit=100')
+@mcp.tool()
+def network_device_details(device_id: str)->dict:
+    """Read details of one device, including port information when returned by UniFi."""
+    if not re.fullmatch(r'[A-Za-z0-9_-]+',device_id):
+        return {'error':'Invalid device ID'}
+    return read('/sites/'+cfg['site_id']+'/devices/'+device_id)
+@mcp.tool()
+def network_device_statistics(device_id: str)->dict:
+    """Read latest device statistics when supported by the Network API."""
+    if not re.fullmatch(r'[A-Za-z0-9_-]+',device_id):
+        return {'error':'Invalid device ID'}
+    return read('/sites/'+cfg['site_id']+'/devices/'+device_id+'/statistics/latest')
+@mcp.tool()
+def protect_application_info()->dict:
+    """Read Protect application metadata only; no footage or camera control."""
+    return read('/meta/info',protect=True)
+@mcp.tool()
+def network_health_summary()->dict:
+    """Summarize reported device states from first page; unknown states remain unknown."""
+    result=network_devices()
+    if 'error' in result:
+        return result
+    counts={}
+    for device in result.get('data',[]):
+        state=str(device.get('state','UNKNOWN'))
+        counts[state]=counts.get(state,0)+1
+    return {'states':counts,'sample_count':sum(counts.values()),'totalCount':result.get('totalCount')}
 class Auth(BaseHTTPMiddleware):
     async def dispatch(self,request,call_next):
         if not secrets.compare_digest(request.headers.get('authorization',''),'Bearer '+cfg['mcp_token']):
@@ -68,6 +105,11 @@ def diagnose():
     except Exception as exc:
         print('UniFi diagnostic failed: '+type(exc).__name__,flush=True)
 diagnose()
+try:
+    result=protect_application_info()
+    print('Protect diagnostic: '+result.get('error','API OK'),flush=True)
+except Exception as exc:
+    print('Protect diagnostic failed: '+type(exc).__name__,flush=True)
 app=mcp.streamable_http_app()
 app.add_middleware(Auth)
 uvicorn.run(app,host='0.0.0.0',port=8765,access_log=False)
