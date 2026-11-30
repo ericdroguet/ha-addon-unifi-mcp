@@ -1,6 +1,6 @@
 name: UniFi MCP
 slug: unifi_mcp
-version: '0.2.0'
+version: '0.3.0'
 description: Local read-only UniFi Network MCP prototype
 arch: [aarch64, amd64]
 startup: application
@@ -13,9 +13,13 @@ options:
   console_id: ''
   site_id: ''
   mcp_token: ''
+  tunnel_id: ''
+  openai_api_key: ''
 schema:
   api_key: password
   base_url: str
   console_id: str
   site_id: str
   mcp_token: password
+  tunnel_id: str
+  openai_api_key: password
