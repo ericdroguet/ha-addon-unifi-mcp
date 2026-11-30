@@ -1,4 +1,4 @@
-import json, re, secrets, threading, time, logging
+import json, re, secrets, threading, time, logging, os, subprocess
 from urllib.parse import quote
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -112,4 +112,22 @@ except Exception as exc:
     print('Protect diagnostic failed: '+type(exc).__name__,flush=True)
 app=mcp.streamable_http_app()
 app.add_middleware(Auth)
+def tunnel_worker():
+    tid=cfg.get('tunnel_id','')
+    key=cfg.get('openai_api_key','')
+    if not tid or not key:
+        print('OpenAI tunnel disabled: configure both fields',flush=True)
+        return
+    env=dict(os.environ, CONTROL_PLANE_TUNNEL_ID=tid,
+             CONTROL_PLANE_API_KEY=key, MCP_SERVER_URL='http://127.0.0.1:8765/mcp',
+             MCP_EXTRA_HEADERS='Authorization: Bearer '+cfg['mcp_token'],
+             MCP_OAUTH_DISCOVERY='disabled', MCP_STARTUP_WAIT_TIMEOUT='2m')
+    while True:
+        try:
+            print('Starting OpenAI tunnel client',flush=True)
+            subprocess.run(['/usr/local/bin/tunnel-client-runtime','run','--health.listen-addr','127.0.0.1:8080'],env=env,check=False)
+        except Exception as exc:
+            print('Tunnel launch failed: '+type(exc).__name__,flush=True)
+        time.sleep(30)
+threading.Thread(target=tunnel_worker,daemon=True).start()
 uvicorn.run(app,host='0.0.0.0',port=8765,access_log=False)
