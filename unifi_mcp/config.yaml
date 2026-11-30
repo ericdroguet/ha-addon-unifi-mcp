@@ -16,6 +16,7 @@ options:
   tunnel_id: ''
   openai_api_key: ''
   history_enabled: true
+  admin_preview_devices: ''
 schema:
   api_key: password
   base_url: str
@@ -25,3 +26,4 @@ schema:
   tunnel_id: str
   openai_api_key: password
   history_enabled: bool
+  admin_preview_devices: str
