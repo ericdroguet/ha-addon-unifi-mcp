@@ -11,7 +11,7 @@ cfg=json.load(open('/data/options.json'))
 if cfg['base_url'].rstrip('/')!='https://api.ui.com':
     raise ValueError('Only official cloud API origin supported')
 for field in ('console_id','site_id'):
-    if not re.fullmatch(r'[A-Za-z0-9_-]+',cfg[field]):
+    if not re.fullmatch(r'[A-Za-z0-9_-]+(?::[0-9]+)?' if field=='console_id' else r'[A-Za-z0-9_-]+',cfg[field]):
         raise ValueError('Missing or invalid identifier: '+field)
 if not cfg['api_key'] or len(cfg['mcp_token'])<32:
     raise ValueError('Configure API key and a random MCP token of at least 32 characters')
