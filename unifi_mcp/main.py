@@ -40,6 +40,34 @@ class Auth(BaseHTTPMiddleware):
         if not secrets.compare_digest(request.headers.get('authorization',''),'Bearer '+cfg['mcp_token']):
             return PlainTextResponse('Unauthorized',status_code=401)
         return await call_next(request)
+def diagnose():
+    try:
+        sites=read('/sites')
+        if 'error' in sites:
+            print('UniFi diagnostic: '+sites['error'],flush=True)
+            return
+        rows=sites.get('data',[])
+        matches=[s for s in rows if cfg['site_id'] in (s.get('id'),s.get('internalReference'))]
+        if not matches and cfg['site_id']=='default' and len(rows)==1:
+            matches=rows
+        if len(matches)!=1:
+            print('UniFi diagnostic: site selection ambiguous; configure exact site ID',flush=True)
+            return
+        sid=matches[0].get('id','')
+        if not re.fullmatch(r'[A-Za-z0-9_-]+',sid):
+            print('UniFi diagnostic: invalid site ID',flush=True)
+            return
+        cfg['site_id']=sid
+        print('UniFi API OK; resolved site ID: '+sid,flush=True)
+        for label in ('devices','clients'):
+            result=read('/sites/'+sid+'/'+label+'?limit=100')
+            if 'error' in result:
+                print(label+': '+result['error'],flush=True)
+            else:
+                print(label+': '+str(result.get('totalCount',len(result.get('data',[]))))+' (reported total or first page)',flush=True)
+    except Exception as exc:
+        print('UniFi diagnostic failed: '+type(exc).__name__,flush=True)
+diagnose()
 app=mcp.streamable_http_app()
 app.add_middleware(Auth)
 uvicorn.run(app,host='0.0.0.0',port=8765,access_log=False)
