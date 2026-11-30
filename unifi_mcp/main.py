@@ -145,7 +145,7 @@ def history_worker():
 @mcp.tool()
 def network_history_status()->dict:
     """Report local collection status; no live UniFi request and no network writes."""
-    return dict(history_state,interval_seconds=300,retention_days=90,site_verified=site_verified,network_writes_enabled=False)
+    return dict(history_state,interval_seconds=300,retention_days=90,site_verified=site_verified,network_writes_enabled=bool(admin and admin.writer))
 
 @mcp.tool()
 def network_history_summary(hours:int=24)->dict:
@@ -158,12 +158,29 @@ def network_history_summary(hours:int=24)->dict:
         return {'error':'History query failed: '+type(exc).__name__}
 
 
-# Administrative previews use official GET data only. The legacy transport
-# is deliberately not attached; no MCP call can authorize a live write.
+# Official advisory previews by default; local transport is explicit opt-in.
+# No MCP call can set or grant operator approval.
 from admin import Admin
 from history import valid_id
+from legacy_radio import LegacyRadioTransport
 admin=None
 admin_error=None
+local_transport=None
+local_error=None
+
+def local_approval():
+    # Only the local add-on administrator can set this value. Never exposed by MCP.
+    try:
+        with open('/data/options.json') as f:
+            current=json.load(f)
+        if current.get('local_write_enabled') is not True:
+            return ''
+        if any(current.get(k)!=cfg.get(k) for k in ('local_host','local_site','local_site_id','local_api_key','local_device_map','local_ca_file','console_id')):
+            return ''
+        value=current.get('local_approval_id','')
+        return value if isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',value) else ''
+    except Exception:
+        return ''
 
 def radio_preview_reader(device_id):
     detail=network_device_details(device_id)
@@ -194,22 +211,37 @@ if site_verified:
         if any(not valid_id(x) for x in allowed):
             raise ValueError('Invalid preview allowlist')
         admin=Admin('/data/unifi_admin.sqlite3',cfg['site_id'],allowed,radio_preview_reader)
+        if cfg.get('local_host'):
+            try:
+                mapping=json.loads(cfg.get('local_device_map','{}'))
+                if not isinstance(mapping,dict) or not mapping or not set(mapping)<=set(allowed):
+                    raise ValueError('Local device mapping must be in explicit preview allowlist')
+                ca=cfg.get('local_ca_file') or None
+                if ca and ca!='/ssl/unifi-ca.pem':
+                    raise ValueError('Unsupported CA path')
+                local_transport=LegacyRadioTransport(cfg['local_host'],cfg['local_site'],cfg['local_site_id'],cfg['local_api_key'],mapping,network_device_details,ca_file=ca,write_enabled=cfg.get('local_write_enabled') is True)
+                admin=Admin('/data/unifi_admin_live.sqlite3',cfg['site_id'],mapping,local_transport.read,writer=local_transport.write if local_transport.write_enabled else None,approval=local_approval)
+            except Exception as exc:
+                if local_transport is not None:
+                    local_transport.close()
+                local_transport=None
+                local_error=type(exc).__name__
     except Exception as exc:
         admin_error=type(exc).__name__
 
 @mcp.tool()
 def network_admin_status()->dict:
     """Read administration capability. No writes or approval actions."""
-    return dict(preview_available=admin is not None,allowed_devices=sorted(admin.allowed) if admin else [],live_writes_enabled=False,approval_required=True,error=admin_error)
+    return dict(preview_available=admin is not None,allowed_devices=sorted(admin.allowed) if admin else [],live_writes_enabled=bool(admin and admin.writer),local_transport_configured=local_transport is not None,approval_required=True,error=admin_error,local_error=local_error)
 
 @mcp.tool()
 def network_admin_prepare_radio(device_id:str,band:str,channel:int|None=None,width:int|None=None,power:str|None=None)->dict:
-    """Create a local advisory preview only. Never applies or authorizes changes."""
+    """Prepare an exact radio plan or advisory preview. Never applies or authorizes changes."""
     if admin is None:
         return {'error':'Administration preview unavailable'}
     try:
         result=admin.prepare(device_id,band,channel,width,power)
-        return dict(result,advisory_only=True,live_writes_enabled=False)
+        return dict(result,advisory_only=not bool(admin.writer),live_writes_enabled=bool(admin.writer))
     except (ValueError,PermissionError) as exc:
         return {'error':str(exc)}
     except Exception as exc:
@@ -221,11 +253,48 @@ def network_admin_plan_status(approval_id:str)->dict:
     if admin is None:
         return {'error':'Administration preview unavailable'}
     try:
-        return dict(admin.status(approval_id),advisory_only=True)
+        return dict(admin.status(approval_id),advisory_only=not bool(admin.writer))
     except (ValueError,PermissionError) as exc:
         return {'error':str(exc)}
     except Exception as exc:
         return {'error':'Plan lookup failed: '+type(exc).__name__}
+
+
+
+@mcp.tool()
+def network_admin_probe(device_id:str)->dict:
+    """Read-only check of local legacy API and device identity; never writes."""
+    if local_transport is None:
+        return {'error':'Local transport not configured'}
+    try:
+        table=local_transport.read(device_id)
+        return {'verified':True,'device_id':device_id,'radio_count':len(table)}
+    except Exception as exc:
+        return {'verified':False,'error':type(exc).__name__}
+
+@mcp.tool()
+def network_admin_execute(approval_id:str)->dict:
+    """Apply one exact plan only after independent local administrator approval. Never approves a plan."""
+    if admin is None or admin.writer is None:
+        return {'error':'Live writes disabled'}
+    try:
+        return admin.execute(approval_id)
+    except (ValueError,PermissionError) as exc:
+        return {'error':str(exc)}
+    except Exception as exc:
+        return {'error':'Execution failed: '+type(exc).__name__}
+
+@mcp.tool()
+def network_admin_prepare_rollback(approval_id:str)->dict:
+    """Prepare a separate restoration plan; requires independent local approval to execute."""
+    if admin is None or admin.writer is None:
+        return {'error':'Live writes disabled'}
+    try:
+        return admin.prepare_rollback(approval_id)
+    except (ValueError,PermissionError) as exc:
+        return {'error':str(exc)}
+    except Exception as exc:
+        return {'error':'Rollback planning failed: '+type(exc).__name__}
 
 
 try:
