@@ -1,0 +1,68 @@
+"""Local-operator approval gate. No UniFi transport or automatic writes."""
+import sqlite3, json, hashlib, time, threading, secrets
+from contextlib import closing
+from history import plan_radio, valid_id
+
+def canonical(value):
+    return json.dumps(value,sort_keys=True,separators=(",",":"),allow_nan=False)
+
+class Admin:
+    def __init__(self,path,site,allowed_devices,reader,writer=None,approval=lambda: "",clock=time.time):
+        self.path=path
+        self.site=site
+        self.allowed=frozenset(allowed_devices)
+        self.reader=reader
+        self.writer=writer
+        self.approval=approval
+        self.clock=clock
+        self.lock=threading.Lock()
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS changes (id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT)")
+    def prepare(self,device,band,channel=None,width=None,power=None):
+        if not valid_id(device) or device not in self.allowed:
+            raise ValueError("Device not explicitly allowed")
+        before,after=plan_radio(self.reader(device),band,channel,width,power)
+        payload={"site":self.site,"device":device,"before":before,"after":after,"expires":int(self.clock())+900,"nonce":secrets.token_hex(16)}
+        raw=canonical(payload)
+        key=hashlib.sha256(raw.encode()).hexdigest()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT INTO changes VALUES(?,?,?,NULL)",(key,raw,"pending"))
+        return {"approval_id":key,**payload,"state":"pending","requires_local_operator_approval":True}
+    def execute(self,key):
+        if not isinstance(key,str) or len(key)!=64:
+            raise ValueError("Invalid approval ID")
+        with self.lock:
+            if self.writer is None:
+                raise PermissionError("Live write transport disabled")
+            approved=self.approval()
+            if not isinstance(approved,str) or not secrets.compare_digest(key,approved):
+                raise PermissionError("Explicit local operator approval missing")
+            with closing(sqlite3.connect(self.path,timeout=5)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                row=db.execute("SELECT payload,state FROM changes WHERE id=?",(key,)).fetchone()
+                if not row or row[1]!="pending":
+                    raise PermissionError("Unknown or already consumed approval")
+                raw=row[0]
+                if not secrets.compare_digest(hashlib.sha256(raw.encode()).hexdigest(),key):
+                    raise PermissionError("Plan integrity failure")
+                p=json.loads(raw)
+                if p["site"]!=self.site or p["device"] not in self.allowed or self.clock()>=p["expires"]:
+                    raise PermissionError("Scope changed or approval expired")
+                if canonical(self.reader(p["device"]))!=canonical(p["before"]):
+                    raise PermissionError("Configuration changed; prepare a new plan")
+                # Commit consumption and backup before the only possible write.
+                db.execute("UPDATE changes SET state='attempted' WHERE id=?",(key,))
+                db.commit()
+            outcome="unknown: verify manually; do not retry automatically"
+            try:
+                self.writer(p["device"],p["after"])
+                if canonical(self.reader(p["device"]))==canonical(p["after"]):
+                    outcome="verified"
+                else:
+                    outcome="verification mismatch; manual review required"
+            except Exception:
+                pass
+            finally:
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("UPDATE changes SET state='finished',outcome=? WHERE id=?",(outcome,key))
+            return {"approval_id":key,"outcome":outcome,"automatic_rollback":False}
