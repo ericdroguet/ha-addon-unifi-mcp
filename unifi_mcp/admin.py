@@ -28,6 +28,21 @@ class Admin:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT INTO changes VALUES(?,?,?,NULL)",(key,raw,"pending"))
         return {"approval_id":key,**payload,"state":"pending","requires_local_operator_approval":True}
+    def status(self,key):
+        if not isinstance(key,str) or len(key)!=64 or any(c not in "0123456789abcdef" for c in key):
+            raise ValueError("Invalid approval ID")
+        with closing(sqlite3.connect(self.path,timeout=5)) as db:
+            row=db.execute("SELECT payload,state,outcome FROM changes WHERE id=?",(key,)).fetchone()
+        if not row:
+            raise ValueError("Unknown plan")
+        if not secrets.compare_digest(hashlib.sha256(row[0].encode()).hexdigest(),key):
+            raise PermissionError("Plan integrity failure")
+        p=json.loads(row[0])
+        if p["site"]!=self.site or p["device"] not in self.allowed:
+            raise PermissionError("Plan out of scope")
+        state="expired" if row[1]=="pending" and self.clock()>=p["expires"] else row[1]
+        return {"approval_id":key,**p,"state":state,"outcome":row[2],"live_writer_configured":self.writer is not None}
+
     def execute(self,key):
         if not isinstance(key,str) or len(key)!=64:
             raise ValueError("Invalid approval ID")
