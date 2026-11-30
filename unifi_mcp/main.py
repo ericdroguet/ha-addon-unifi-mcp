@@ -113,10 +113,13 @@ except Exception as exc:
 app=mcp.streamable_http_app()
 app.add_middleware(Auth)
 def tunnel_worker():
-    tid=cfg.get('tunnel_id','')
-    key=cfg.get('openai_api_key','')
+    tid=re.sub(r'\s+', '', cfg.get('tunnel_id') or '')
+    key=re.sub(r'\s+', '', cfg.get('openai_api_key') or '')
     if not tid or not key:
         print('OpenAI tunnel disabled: configure both fields',flush=True)
+        return
+    if not re.fullmatch(r'tunnel_[A-Za-z0-9_-]+',tid) or not key.startswith('sk-'):
+        print('OpenAI tunnel: invalid tunnel ID or API key format; check configuration',flush=True)
         return
     env=dict(os.environ, CONTROL_PLANE_TUNNEL_ID=tid,
              CONTROL_PLANE_API_KEY=key, MCP_SERVER_URL='http://127.0.0.1:8765/mcp',
