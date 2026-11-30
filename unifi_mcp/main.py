@@ -16,7 +16,7 @@ for field in ('console_id','site_id'):
 if not cfg['api_key'] or len(cfg['mcp_token'])<32:
     raise ValueError('Configure API key and a random MCP token of at least 32 characters')
 mcp=FastMCP('UniFi read-only',host='0.0.0.0',port=8765,stateless_http=True,json_response=True)
-prefix='https://api.ui.com/v1/connector/consoles/'+quote(cfg['console_id'],safe='')+'/proxy/network/integration/v1'
+prefix='https://api.ui.com/v1/connector/consoles/'+quote(cfg['console_id'],safe='')+'/network/integration/v1'
 def read(path):
     with httpx.Client(timeout=15,follow_redirects=False,trust_env=False) as client:
         response=client.get(prefix+path,headers={'X-API-KEY':cfg['api_key'],'Accept':'application/json'})
