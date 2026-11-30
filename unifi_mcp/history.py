@@ -1,5 +1,6 @@
 """V5 supervision and conservative radio-change planning. No live writes here."""
 import sqlite3, time, threading, math, hashlib, json, copy, re
+from contextlib import contextmanager
 
 DAY = 86400
 def valid_id(value):
@@ -58,10 +59,15 @@ class History:
             CREATE TABLE IF NOT EXISTS device_metrics(ts INTEGER, ap TEXT, cpu REAL, memory REAL, tx REAL, rx REAL, PRIMARY KEY(ts,ap));
             CREATE TABLE IF NOT EXISTS radio_config(ts INTEGER, ap TEXT, config TEXT, PRIMARY KEY(ts,ap));
             """)
+    @contextmanager
     def db(self):
         db=sqlite3.connect(self.path,timeout=5)
-        db.execute("PRAGMA journal_mode=WAL")
-        return db
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            with db:
+                yield db
+        finally:
+            db.close()
     @staticmethod
     def number(x,maximum=None):
         return x if type(x) in (float,int) and math.isfinite(x) and x>=0 and (maximum is None or x<=maximum) else None
