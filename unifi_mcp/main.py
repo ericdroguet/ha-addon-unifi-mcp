@@ -6,6 +6,7 @@ from starlette.responses import PlainTextResponse
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 import uvicorn
+from history import History
 
 cfg=json.load(open('/data/options.json'))
 if cfg['base_url'].rstrip('/')!='https://api.ui.com':
@@ -20,13 +21,22 @@ prefix='https://api.ui.com/v1/connector/consoles/'+quote(cfg['console_id'],safe=
 logging.getLogger('httpx').setLevel(logging.WARNING)
 lock=threading.Lock()
 last_request=0.0
+cooldown_until=0.0
 protect_prefix=prefix.replace('/network/integration/v1','/protect/integration/v1')
 def read(path, protect=False):
-    global last_request
+    global last_request, cooldown_until
     with lock:
+        if time.monotonic()<cooldown_until:
+            return {'error':'UniFi API cooldown active'}
         time.sleep(max(0, 1.0-(time.monotonic()-last_request)))
         last_request=time.monotonic()
-        return request(path, protect)
+        try:
+            result=request(path, protect)
+        except (httpx.HTTPError, ValueError):
+            return {'error':'UniFi request failed'}
+        if result.get('error')=='UniFi HTTP 429':
+            cooldown_until=time.monotonic()+300
+        return result
 def request(path, protect=False):
     with httpx.Client(timeout=15,follow_redirects=False,trust_env=False) as client:
         response=client.get((protect_prefix if protect else prefix)+path,headers={'X-API-KEY':cfg['api_key'],'Accept':'application/json'})
@@ -102,9 +112,191 @@ def diagnose():
                 print(label+': '+result['error'],flush=True)
             else:
                 print(label+': '+str(result.get('totalCount',len(result.get('data',[]))))+' (reported total or first page)',flush=True)
+        return True
     except Exception as exc:
         print('UniFi diagnostic failed: '+type(exc).__name__,flush=True)
-diagnose()
+site_verified=diagnose() is True
+history=None
+history_state={'enabled':False,'last_attempt':None,'last_success':None,'last_error':None}
+if cfg.get('history_enabled',True) and site_verified:
+    try:
+        history=History('/data/unifi_history.sqlite3',network_devices,network_clients,network_device_statistics,network_device_details)
+        history_state['enabled']=True
+    except Exception as exc:
+        history_state['last_error']=type(exc).__name__
+        print('History unavailable: '+type(exc).__name__,flush=True)
+
+def history_worker():
+    while True:
+        start=time.monotonic()
+        history_state['last_attempt']=int(time.time())
+        try:
+            result=history.collect()
+            if 'error' in result:
+                history_state['last_error']=result['error']
+            else:
+                history_state['last_success']=result['timestamp']
+                history_state['last_error']=None if not result['errors'] else 'Partial collection'
+        except Exception as exc:
+            history_state['last_error']=type(exc).__name__
+            print('History collection failed: '+type(exc).__name__,flush=True)
+        time.sleep(max(60,300-(time.monotonic()-start)))
+
+@mcp.tool()
+def network_history_status()->dict:
+    """Report local collection status; no live UniFi request and no network writes."""
+    return dict(history_state,interval_seconds=300,retention_days=90,site_verified=site_verified,network_writes_enabled=bool(admin and admin.writer))
+
+@mcp.tool()
+def network_history_summary(hours:int=24)->dict:
+    """Analyze locally sampled Wi-Fi retries and observed AP transitions for 1 to 168 hours. No network writes."""
+    if history is None:
+        return {'error':'History unavailable',**network_history_status()}
+    try:
+        return history.summary(hours)
+    except Exception as exc:
+        return {'error':'History query failed: '+type(exc).__name__}
+
+
+# Official advisory previews by default; local transport is explicit opt-in.
+# No MCP call can set or grant operator approval.
+from admin import Admin
+from history import valid_id
+from legacy_radio import LegacyRadioTransport
+admin=None
+admin_error=None
+local_transport=None
+local_error=None
+
+def local_approval():
+    # Only the local add-on administrator can set this value. Never exposed by MCP.
+    try:
+        with open('/data/options.json') as f:
+            current=json.load(f)
+        if current.get('local_write_enabled') is not True:
+            return ''
+        if any(current.get(k)!=cfg.get(k) for k in ('local_host','local_site','local_site_id','local_api_key','local_device_map','local_ca_file','console_id')):
+            return ''
+        value=current.get('local_approval_id','')
+        return value if isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',value) else ''
+    except Exception:
+        return ''
+
+def radio_preview_reader(device_id):
+    detail=network_device_details(device_id)
+    if detail.get('error') or detail.get('id')!=device_id or detail.get('state')!='ONLINE':
+        raise ValueError('Device unavailable or identity mismatch')
+    features=detail.get('features',{})
+    if not isinstance(features,dict) or 'accessPoint' not in features:
+        raise ValueError('Not an access point')
+    radios=detail.get('interfaces',{}).get('radios')
+    if not isinstance(radios,list) or not radios:
+        raise ValueError('No verified radio data')
+    bands={2.4:'ng',5:'na',6:'6e'}
+    output=[]
+    for radio in radios:
+        if radio.get('frequencyGHz') not in bands:
+            raise ValueError('Unknown radio band')
+        power=radio.get('txPowerMode')
+        if not isinstance(power,str):
+            raise ValueError('Unknown radio power')
+        output.append(dict(radio=bands[radio['frequencyGHz']],channel=radio.get('channel'),ht=radio.get('channelWidthMHz'),tx_power_mode=power.lower(),source=radio))
+    return output
+
+if site_verified:
+    try:
+        # Explicit, locally configured device allowlist, empty by default.
+        allowed=cfg.get('admin_preview_devices','').split(',')
+        allowed=[x.strip() for x in allowed if x.strip()]
+        if any(not valid_id(x) for x in allowed):
+            raise ValueError('Invalid preview allowlist')
+        admin=Admin('/data/unifi_admin.sqlite3',cfg['site_id'],allowed,radio_preview_reader)
+        if cfg.get('local_host'):
+            try:
+                mapping=json.loads(cfg.get('local_device_map','{}'))
+                if not isinstance(mapping,dict) or not mapping or not set(mapping)<=set(allowed):
+                    raise ValueError('Local device mapping must be in explicit preview allowlist')
+                ca=cfg.get('local_ca_file') or None
+                if ca and ca!='/ssl/unifi-ca.pem':
+                    raise ValueError('Unsupported CA path')
+                local_transport=LegacyRadioTransport(cfg['local_host'],cfg['local_site'],cfg['local_site_id'],cfg['local_api_key'],mapping,network_device_details,ca_file=ca,write_enabled=cfg.get('local_write_enabled') is True)
+                admin=Admin('/data/unifi_admin_live.sqlite3',cfg['site_id'],mapping,local_transport.read,writer=local_transport.write if local_transport.write_enabled else None,approval=local_approval)
+            except Exception as exc:
+                if local_transport is not None:
+                    local_transport.close()
+                local_transport=None
+                local_error=type(exc).__name__
+    except Exception as exc:
+        admin_error=type(exc).__name__
+
+@mcp.tool()
+def network_admin_status()->dict:
+    """Read administration capability. No writes or approval actions."""
+    return dict(preview_available=admin is not None,allowed_devices=sorted(admin.allowed) if admin else [],live_writes_enabled=bool(admin and admin.writer),local_transport_configured=local_transport is not None,approval_required=True,error=admin_error,local_error=local_error)
+
+@mcp.tool()
+def network_admin_prepare_radio(device_id:str,band:str,channel:int|None=None,width:int|None=None,power:str|None=None)->dict:
+    """Prepare an exact radio plan or advisory preview. Never applies or authorizes changes."""
+    if admin is None:
+        return {'error':'Administration preview unavailable'}
+    try:
+        result=admin.prepare(device_id,band,channel,width,power)
+        return dict(result,advisory_only=not bool(admin.writer),live_writes_enabled=bool(admin.writer))
+    except (ValueError,PermissionError) as exc:
+        return {'error':str(exc)}
+    except Exception as exc:
+        return {'error':'Preview failed: '+type(exc).__name__}
+
+@mcp.tool()
+def network_admin_plan_status(approval_id:str)->dict:
+    """Read previously saved advisory preview, expiration and state."""
+    if admin is None:
+        return {'error':'Administration preview unavailable'}
+    try:
+        return dict(admin.status(approval_id),advisory_only=not bool(admin.writer))
+    except (ValueError,PermissionError) as exc:
+        return {'error':str(exc)}
+    except Exception as exc:
+        return {'error':'Plan lookup failed: '+type(exc).__name__}
+
+
+
+@mcp.tool()
+def network_admin_probe(device_id:str)->dict:
+    """Read-only check of local legacy API and device identity; never writes."""
+    if local_transport is None:
+        return {'error':'Local transport not configured'}
+    try:
+        table=local_transport.read(device_id)
+        return {'verified':True,'device_id':device_id,'radio_count':len(table)}
+    except Exception as exc:
+        return {'verified':False,'error':type(exc).__name__}
+
+@mcp.tool()
+def network_admin_execute(approval_id:str)->dict:
+    """Apply one exact plan only after independent local administrator approval. Never approves a plan."""
+    if admin is None or admin.writer is None:
+        return {'error':'Live writes disabled'}
+    try:
+        return admin.execute(approval_id)
+    except (ValueError,PermissionError) as exc:
+        return {'error':str(exc)}
+    except Exception as exc:
+        return {'error':'Execution failed: '+type(exc).__name__}
+
+@mcp.tool()
+def network_admin_prepare_rollback(approval_id:str)->dict:
+    """Prepare a separate restoration plan; requires independent local approval to execute."""
+    if admin is None or admin.writer is None:
+        return {'error':'Live writes disabled'}
+    try:
+        return admin.prepare_rollback(approval_id)
+    except (ValueError,PermissionError) as exc:
+        return {'error':str(exc)}
+    except Exception as exc:
+        return {'error':'Rollback planning failed: '+type(exc).__name__}
+
+
 try:
     result=protect_application_info()
     print('Protect diagnostic: '+result.get('error','API OK'),flush=True)
@@ -133,4 +325,6 @@ def tunnel_worker():
             print('Tunnel launch failed: '+type(exc).__name__,flush=True)
         time.sleep(30)
 threading.Thread(target=tunnel_worker,daemon=True).start()
+if history is not None:
+    threading.Thread(target=history_worker,daemon=True,name='unifi-history').start()
 uvicorn.run(app,host='0.0.0.0',port=8765,access_log=False)
