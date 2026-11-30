@@ -5,7 +5,7 @@ import re
 import ssl
 import httpx
 from history import valid_id
-from admin import canonical
+from admin import canonical, validate_change
 
 class LegacyRadioTransport:
     def __init__(self,host,site,site_id,api_key,allowed,official_reader,ca_file=None,*,write_enabled=False,transport=None):
@@ -61,34 +61,13 @@ class LegacyRadioTransport:
     def read(self,device):
         return copy.deepcopy(self._device(device)["radio_table"])
 
-    @staticmethod
-    def validate_change(before,after):
-        if not isinstance(before,list) or not isinstance(after,list) or len(before)!=len(after):
-            raise ValueError("Radio table shape changed")
-        changed=0
-        for old,new in zip(before,after):
-            if not isinstance(old,dict) or not isinstance(new,dict) or old.keys()!=new.keys() or old.get("radio")!=new.get("radio"):
-                raise ValueError("Radio structure changed")
-            diff={k for k in old if canonical(old[k])!=canonical(new[k])}
-            if not diff:
-                continue
-            changed+=1
-            band=old.get("radio")
-            if band not in ("ng","na") or old.get("tx_power_mode") not in ("low","medium","high","auto") or not diff <= {"channel","ht","tx_power_mode"}:
-                raise PermissionError("Unsupported change")
-            if "channel" in diff and (band!="ng" or type(new["channel"])!=int or new["channel"] not in (1,6,11)):
-                raise PermissionError("Only 2.4 GHz channels 1, 6, 11 initially")
-            if "ht" in diff and (type(new["ht"])!=int or new["ht"] not in ((20,) if band=="ng" else (20,40,80))):
-                raise PermissionError("Unsupported width")
-            if "tx_power_mode" in diff and new["tx_power_mode"] not in ("low","medium","high","auto"):
-                raise PermissionError("Unsupported power")
-        if changed!=1:
-            raise PermissionError("Exactly one radio must change")
+    validate_change = staticmethod(validate_change)
 
     def write(self,device,before,after,approval_check):
         if not self.write_enabled:
             raise PermissionError("Live write disabled")
         self.validate_change(before,after)
+        self.validate_change(after,before)
         current=self._device(device)
         if canonical(current["radio_table"])!=canonical(before):
             raise PermissionError("Configuration changed; new plan required")
