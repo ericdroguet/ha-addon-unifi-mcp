@@ -78,6 +78,8 @@ class Admin:
                 raise PermissionError("Explicit local operator approval missing")
             with closing(sqlite3.connect(self.path,timeout=5)) as db:
                 db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM changes WHERE state='attempted' OR (state='finished' AND outcome!='verified') LIMIT 1").fetchone():
+                    raise PermissionError("Unresolved earlier write; manual review required")
                 row=db.execute("SELECT payload,state FROM changes WHERE id=?",(key,)).fetchone()
                 if not row or row[1]!="pending":
                     raise PermissionError("Unknown or already consumed approval")
@@ -97,7 +99,10 @@ class Admin:
                 db.commit()
             outcome="unknown: verify manually; do not retry automatically"
             try:
-                self.writer(p["device"],p["after"])
+                def still_approved():
+                    approved=self.approval()
+                    return self.clock()<p["expires"] and isinstance(approved,str) and secrets.compare_digest(key,approved)
+                self.writer(p["device"],p["before"],p["after"],still_approved)
                 if canonical(self.reader(p["device"]))==canonical(p["after"]):
                     outcome="verified"
                 else:
