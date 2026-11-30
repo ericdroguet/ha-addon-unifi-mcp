@@ -43,6 +43,30 @@ class Admin:
         state="expired" if row[1]=="pending" and self.clock()>=p["expires"] else row[1]
         return {"approval_id":key,**p,"state":state,"outcome":row[2],"live_writer_configured":self.writer is not None}
 
+    def prepare_rollback(self,key):
+        """Create a new, independently approved plan to restore a verified write."""
+        with self.lock:
+            if self.writer is None:
+                raise PermissionError("Live write transport disabled")
+            original=self.status(key)
+            if original["state"]!="finished" or original["outcome"]!="verified":
+                raise PermissionError("Original write not verified; manual review required")
+            if original.get("rollback_of"):
+                raise PermissionError("Rollback of rollback requires a new normal plan")
+            device=original["device"]
+            current=self.reader(device)
+            if canonical(current)!=canonical(original["after"]):
+                raise PermissionError("Configuration differs from verified post-write state")
+            payload={"site":self.site,"device":device,"before":original["after"],
+                     "after":original["before"],"expires":int(self.clock())+900,
+                     "nonce":secrets.token_hex(16),"rollback_of":key}
+            raw=canonical(payload)
+            rollback_id=hashlib.sha256(raw.encode()).hexdigest()
+            with closing(sqlite3.connect(self.path,timeout=5)) as db, db:
+                db.execute("INSERT INTO changes VALUES(?,?,?,NULL)",(rollback_id,raw,"pending"))
+            return {"approval_id":rollback_id,**payload,"state":"pending",
+                    "requires_local_operator_approval":True}
+
     def execute(self,key):
         if not isinstance(key,str) or len(key)!=64:
             raise ValueError("Invalid approval ID")
