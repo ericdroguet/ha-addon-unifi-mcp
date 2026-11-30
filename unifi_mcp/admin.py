@@ -50,6 +50,9 @@ class Admin:
                     raise PermissionError("Scope changed or approval expired")
                 if canonical(self.reader(p["device"]))!=canonical(p["before"]):
                     raise PermissionError("Configuration changed; prepare a new plan")
+                approved=self.approval()
+                if self.clock()>=p["expires"] or not isinstance(approved,str) or not secrets.compare_digest(key,approved):
+                    raise PermissionError("Approval expired or revoked during verification")
                 # Commit consumption and backup before the only possible write.
                 db.execute("UPDATE changes SET state='attempted' WHERE id=?",(key,))
                 db.commit()
