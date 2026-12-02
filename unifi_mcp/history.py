@@ -49,6 +49,7 @@ class History:
         self.clients=clients
         self.stats=stats
         self.details=details
+        self.client_history=None
         self.clock=clock
         self.guard=threading.Lock()
         with self.db() as db:
@@ -107,6 +108,10 @@ class History:
                     db.executemany("INSERT OR REPLACE INTO "+table+" VALUES("+",".join("?"*n)+")",data)
                 for table in ("cycles","radios","associations","device_metrics","radio_config"):
                     db.execute("DELETE FROM "+table+" WHERE ts < ?",(ts-90*DAY,))
+            # Client telemetry is independent; failures cannot invalidate radio history.
+            if self.client_history is not None:
+                try:self.client_history.collect(devices,clients)
+                except Exception:pass
             return {"timestamp":ts,"aps":len(aps),"errors":errors}
         finally:
             self.guard.release()
