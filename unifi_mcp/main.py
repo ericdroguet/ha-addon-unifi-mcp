@@ -7,6 +7,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 import uvicorn
 from history import History
+from client_history import ClientHistory, LocalReader
 
 cfg=json.load(open('/data/options.json'))
 if cfg['base_url'].rstrip('/')!='https://api.ui.com':
@@ -125,6 +126,34 @@ if cfg.get('history_enabled',True) and site_verified:
     except Exception as exc:
         history_state['last_error']=type(exc).__name__
         print('History unavailable: '+type(exc).__name__,flush=True)
+
+# Separate local GET-only collector. Never enables local administration.
+client_history=None
+client_history_error=None
+if history is not None and cfg.get('client_stats_enabled',False):
+    try:
+        ca=cfg.get('client_stats_ca_file') or None
+        client_reader=LocalReader(cfg['client_stats_host'],cfg['client_stats_site'],cfg['client_stats_api_key'],ca)
+        client_history=ClientHistory('/data/unifi_client_history.sqlite3',client_reader.read,cfg['client_stats_site_id'])
+        history.client_history=client_history
+    except Exception as exc:
+        client_history_error=type(exc).__name__
+
+@mcp.tool()
+def network_client_retry_status()->dict:
+    """Status of the read-only local station collector; no live request."""
+    return {'configured':cfg.get('client_stats_enabled',False),'active':client_history is not None,
+            'configuration_error':client_history_error,'collection':dict(client_history.state) if client_history else None,
+            'interval_seconds':300,'retention_days':90,'network_writes':False}
+
+@mcp.tool()
+def network_client_retry_summary(hours:int=24,band:float|None=None,limit:int=30)->dict:
+    """Rank observed client retry counter deltas by client, AP, band and channel. No writes."""
+    if client_history is None:return {'error':'Local client history not configured',**network_client_retry_status()}
+    try:return client_history.summary(hours,band,limit)
+    except (ValueError,TypeError) as exc:return {'error':str(exc)}
+    except Exception as exc:return {'error':'Client history query failed: '+type(exc).__name__}
+
 
 def history_worker():
     while True:
