@@ -1,8 +1,10 @@
 """Local-only snapshot detector. No snapshots or license plates are persisted by the detector; model labels only."""
-import cv2, numpy as np, json, os, time, urllib.request, datetime, logging
+import cv2, numpy as np, json, os, time, urllib.request, datetime, logging, threading
+from protect_registry import ProtectRegistry, normalize_plate
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 cv2.setNumThreads(2)
-cfg=json.loads(json.load(open("/data/options.json"))["configuration"])
+options=json.load(open("/data/options.json"))
+cfg=json.loads(options["configuration"])
 cams=cfg.get("cameras",{})
 if not cams: raise SystemExit("Configure cameras before starting")
 period=max(90,int(cfg.get("interval",300)))
@@ -11,6 +13,42 @@ token=os.environ["SUPERVISOR_TOKEN"]
 def api(path,data=None):
     req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
     with urllib.request.urlopen(req,timeout=18) as res: return res.read()
+# Optional full registry sync: isolated from camera scanning; never log or persist plates.
+registry_models={}
+def registry_status(state):
+    try:
+        api("states/sensor.parking_vision_registry",{"state":state,"attributes":{"friendly_name":"Parking Vision - Registre Protect","icon":"mdi:car-connected","known_count":len(registry_models)}})
+    except Exception:
+        pass
+def sync_registry():
+    global registry_models
+    host=options.get("protect_host","").strip()
+    username=options.get("protect_username","")
+    password=options.get("protect_password","")
+    if not (host and username and password):
+        registry_status("not_configured")
+        logging.info("Protect registry sync not configured; existing manual mappings remain active")
+        return
+    try:
+        client=ProtectRegistry(host,username,password,options.get("protect_tls_sha256",""))
+    except ValueError:
+        registry_status("invalid_config")
+        logging.warning("Invalid Protect registry settings; existing mappings remain active")
+        return
+    delay=300
+    while True:
+        try:
+            registry_models=client.refresh()
+            registry_status("synced")
+            delay=300
+            logging.info("Protect registry synced: %d named vehicles",len(registry_models))
+        except Exception as exc:
+            # Do not log controller responses, raw URLs, credentials or plates.
+            registry_status("retry")
+            logging.warning("Protect registry sync failed (%s); previous mappings retained",type(exc).__name__)
+            delay=min(3600,delay*2)
+        time.sleep(delay)
+threading.Thread(target=sync_registry,daemon=True,name="protect-registry").start()
 net=cv2.dnn.readNetFromCaffe("/app/model.prototxt","/app/model.caffemodel")
 classes={7:"car",6:"bus",14:"motorbike"}
 def detect(frame, threshold=.35):
@@ -84,8 +122,8 @@ def merge_identity(name,c,result):
             try:
                 e=json.loads(api("states/"+eid))
                 a=e.get("attributes",{})
-                plate="".join(ch for ch in str(a.get("license_plate","")).upper() if ch.isalnum())
-                model=cfg.get("known_plates",{}).get(plate)
+                plate=normalize_plate(a.get("license_plate"))
+                model=cfg.get("known_plates",{}).get(plate) or registry_models.get(plate)
                 stamp=datetime.datetime.fromisoformat(e["state"].replace("Z","+00:00")).timestamp()
                 key=eid+":"+e["state"]
                 if model and key not in used and 0<=now-stamp<=900 and stamp>=first-(900 if not old else 120):
@@ -178,3 +216,4 @@ while True:
         except Exception:
             logging.exception("HA event read failed: %s",name)
     time.sleep(10)
+
