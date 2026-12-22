@@ -1,6 +1,6 @@
 """Local-only snapshot detector. No snapshots or license plates are persisted by the detector; model labels only."""
 import cv2, numpy as np, json, os, time, urllib.request, datetime, logging, threading
-from protect_registry import ProtectRegistry, normalize_plate
+from protect_registry import ProtectRegistry, normalize_plate, parse_groups
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 cv2.setNumThreads(2)
 options=json.load(open("/data/options.json"))
@@ -10,9 +10,9 @@ if not cams: raise SystemExit("Configure cameras before starting")
 period=max(90,int(cfg.get("interval",300)))
 base="http://supervisor/core/api/"
 token=os.environ["SUPERVISOR_TOKEN"]
-def api(path,data=None):
+def api(path,data=None,timeout=18):
     req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
-    with urllib.request.urlopen(req,timeout=18) as res: return res.read()
+    with urllib.request.urlopen(req,timeout=timeout) as res: return res.read()
 # Optional full registry sync: isolated from camera scanning; never log or persist plates.
 registry_models={}
 def registry_status(state):
@@ -25,26 +25,29 @@ def sync_registry():
     host=options.get("protect_host","").strip()
     username=options.get("protect_username","")
     password=options.get("protect_password","")
-    if not (host and username and password):
-        registry_status("not_configured")
-        logging.info("Protect registry sync not configured; existing manual mappings remain active")
-        return
-    try:
-        client=ProtectRegistry(host,username,password,options.get("protect_tls_sha256",""))
-    except ValueError:
-        registry_status("invalid_config")
-        logging.warning("Invalid Protect registry settings; existing mappings remain active")
-        return
+    client=None
+    if host and username and password:
+        try:
+            client=ProtectRegistry(host,username,password,options.get("protect_tls_sha256",""))
+        except ValueError:
+            logging.warning("Invalid optional Protect settings; trying HA bridge")
     delay=300
     while True:
         try:
-            registry_models=client.refresh()
+            if client:
+                fresh=client.refresh()
+            else:
+                data=json.loads(api("services/parking_vision_bridge/read_registry?return_response",{},timeout=35))
+                groups=data.get("service_response",{}).get("groups")
+                if not isinstance(groups,list): raise ValueError("Invalid registry bridge response")
+                fresh=parse_groups(groups)
+            registry_models=fresh
             registry_status("synced")
             delay=300
             logging.info("Protect registry synced: %d named vehicles",len(registry_models))
         except Exception as exc:
             # Do not log controller responses, raw URLs, credentials or plates.
-            registry_status("retry")
+            registry_status("retry" if client or registry_models else "waiting_bridge")
             logging.warning("Protect registry sync failed (%s); previous mappings retained",type(exc).__name__)
             delay=min(3600,delay*2)
         time.sleep(delay)

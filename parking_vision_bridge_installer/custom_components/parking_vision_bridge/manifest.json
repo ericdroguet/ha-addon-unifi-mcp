@@ -1,0 +1,1 @@
+{"domain":"parking_vision_bridge","name":"Parking Vision - Protect Bridge","version":"0.1.0","config_flow":true,"dependencies":["unifiprotect"],"documentation":"https://github.com/ericdroguet/ha-addon-unifi-mcp","codeowners":[],"iot_class":"local_polling","integration_type":"service"}

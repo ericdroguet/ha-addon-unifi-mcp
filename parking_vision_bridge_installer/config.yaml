@@ -1,0 +1,15 @@
+name: Parking Vision Bridge Installer (one-time)
+slug: parking_vision_bridge_installer
+description: Installs a read-only Protect registry bridge in Home Assistant, then exits
+version: "0.1.0"
+arch:
+  - aarch64
+  - amd64
+startup: once
+boot: manual
+init: false
+map:
+  - type: homeassistant_config
+    read_only: false
+options: {}
+schema: {}

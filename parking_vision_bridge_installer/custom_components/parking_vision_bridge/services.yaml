@@ -1,0 +1,3 @@
+read_registry:
+  name: Read known vehicle registry
+  description: Read only named plate identities from the existing local UniFi Protect integration.

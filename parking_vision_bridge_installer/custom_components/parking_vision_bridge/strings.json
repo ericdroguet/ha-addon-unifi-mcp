@@ -1,0 +1,1 @@
+{"config":{"step":{"user":{"title":"Parking Vision","description":"Réutilise la connexion UniFi Protect de Home Assistant pour lire les véhicules nommés. Aucun identifiant supplémentaire."}},"abort":{"already_configured":"Déjà configuré."}}}
