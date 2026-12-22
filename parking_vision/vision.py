@@ -13,19 +13,19 @@ def api(path,data=None):
     with urllib.request.urlopen(req,timeout=18) as res: return res.read()
 net=cv2.dnn.readNetFromCaffe("/app/model.prototxt","/app/model.caffemodel")
 classes={7:"car",6:"bus",14:"motorbike"}
-def detect(frame):
+def detect(frame, threshold=.35):
     h,w=frame.shape[:2]
     net.setInput(cv2.dnn.blobFromImage(frame,0.007843,(300,300),127.5,swapRB=False))
     result=net.forward()[0,0]
     boxes=[]; conf=[]; kinds=[]
     for _,cls,score,x1,y1,x2,y2 in result:
-        if int(cls) not in classes or score<.35: continue
+        if int(cls) not in classes or score<threshold: continue
         x1,y1,x2,y2=np.clip([x1,y1,x2,y2],0,1)
         if x2-x1<.04 or y2-y1<.05: continue
         boxes.append([int(x1*w),int(y1*h),int((x2-x1)*w),int((y2-y1)*h)])
         conf.append(float(score)); kinds.append(classes[int(cls)])
     out=[]
-    for i in np.asarray(cv2.dnn.NMSBoxes(boxes,conf,.35,.4)).reshape(-1):
+    for i in np.asarray(cv2.dnn.NMSBoxes(boxes,conf,threshold,.4)).reshape(-1):
         x,y,bw,bh=boxes[i]
         out.append({"kind":kinds[i],"confidence":round(conf[i],2),"box":[round(x/w,3),round(y/h,3),round((x+bw)/w,3),round((y+bh)/h,3)]})
     return out
@@ -48,6 +48,23 @@ def scan(name,c):
         z=zone_for(obj,c["zones"])
         if z and obj["confidence"]>result[z].get("confidence",0):
             result[z]={"status":"detected",**obj}
+    # Close-up views help the small or partly occluded objects in a fixed camera.
+    if c.get("detail",False):
+        h,w=img.shape[:2]
+        for z,(l,t,r,b) in c["zones"].items():
+            if result[z].get("confidence",0)>=.85: continue
+            x0,y0,x3,y3=int(l*w),int(t*h),int(r*w),int(b*h)
+            crop=img[y0:y3,x0:x3]
+            if crop.size==0: continue
+            expected="motorbike" if z in ("ce04","quad") else "car"
+            candidates=[o for o in detect(crop,.28) if o["kind"]==expected]
+            if not candidates: continue
+            obj=max(candidates,key=lambda o:o["confidence"])
+            if obj["confidence"] > result[z].get("confidence",0):
+                a,bb,cc,dd=obj["box"]
+                obj["box"]=[round(l+a*(r-l),3),round(t+bb*(b-t),3),round(l+cc*(r-l),3),round(t+dd*(b-t),3)]
+                result[z]={"status":"detected","method":"crop",**obj}
+                objects.append(obj)
     attributes={"friendly_name":"Vision locale "+name,"icon":"mdi:car-search","positions":result,"objects":objects,"updated_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"source":c["entity"]}
     api("states/sensor.parking_vision_"+name,{"state":str(sum(v["status"]=="detected" for v in result.values())),"attributes":attributes})
     logging.info("%s: %s",name,{k:v["status"] for k,v in result.items()})
