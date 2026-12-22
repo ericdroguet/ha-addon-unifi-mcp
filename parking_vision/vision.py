@@ -38,6 +38,15 @@ def zone_for(obj,zones):
         fraction=overlap/((x2-x1)*(y2-y1))
         if fraction>.22: matches.append((fraction,name))
     return max(matches)[1] if matches else None
+misses={}
+def plausible(obj,z,c):
+    # Reject tiny false positives relative to the calibrated parking slot.
+    threshold=float(c.get("min_coverage",{}).get(z,0))
+    if not threshold: return True
+    l,t,r,b=c["zones"][z]
+    x1,y1,x2,y2=obj["box"]
+    overlap=max(0,min(r,x2)-max(l,x1))*max(0,min(b,y2)-max(t,y1))
+    return overlap/((r-l)*(b-t))>=threshold
 def scan(name,c):
     raw=api("camera_proxy/"+c["entity"]+"?width=960&height=540")
     img=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR)
@@ -46,7 +55,7 @@ def scan(name,c):
     result={k:{"status":"not_detected"} for k in c["zones"]}
     for obj in objects:
         z=zone_for(obj,c["zones"])
-        if z and obj["confidence"]>result[z].get("confidence",0):
+        if z and plausible(obj,z,c) and obj["confidence"]>result[z].get("confidence",0):
             result[z]={"status":"detected",**obj}
     # Close-up views help the small or partly occluded objects in a fixed camera.
     if c.get("detail",False):
@@ -57,7 +66,7 @@ def scan(name,c):
             crop=img[y0:y3,x0:x3]
             if crop.size==0: continue
             expected="motorbike" if z in ("ce04","quad") else "car"
-            candidates=[o for o in detect(crop,.28) if o["kind"]==expected]
+            candidates=[o for o in detect(crop,.28) if o["kind"]==expected and (o["box"][2]-o["box"][0])*(o["box"][3]-o["box"][1])>=float(c.get("min_coverage",{}).get(z,0))]
             if not candidates: continue
             obj=max(candidates,key=lambda o:o["confidence"])
             if obj["confidence"] > result[z].get("confidence",0):
@@ -65,9 +74,21 @@ def scan(name,c):
                 obj["box"]=[round(l+a*(r-l),3),round(t+bb*(b-t),3),round(l+cc*(r-l),3),round(t+dd*(b-t),3)]
                 result[z]={"status":"detected","method":"crop",**obj}
                 objects.append(obj)
+    confirm_again=False
+    for z in c.get("confirm_empty",[]):
+        key=(name,z)
+        if result[z]["status"]=="detected":
+            misses[key]=0
+        else:
+            misses[key]=misses.get(key,0)+1
+            if misses[key]>=2:
+                result[z]={"status":"confirmed_empty","checks":misses[key]}
+            else:
+                confirm_again=True
     attributes={"friendly_name":"Vision locale "+name,"icon":"mdi:car-search","positions":result,"objects":objects,"updated_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"source":c["entity"]}
     api("states/sensor.parking_vision_"+name,{"state":str(sum(v["status"]=="detected" for v in result.values())),"attributes":attributes})
     logging.info("%s: %s",name,{k:v["status"] for k,v in result.items()})
+    return confirm_again
 seen={}; due={n:0 for n in cams}
 while True:
     for name,c in cams.items():
@@ -81,8 +102,10 @@ while True:
                 seen[eid]=value
             if now>=due[name]:
                 due[name]=now+period
-                try: scan(name,c)
+                try:
+                    if scan(name,c): due[name]=min(due[name],time.monotonic()+20)
                 except Exception:
+                    for z in c.get("confirm_empty",[]): misses[(name,z)]=0
                     logging.exception("Snapshot failed: %s",name)
                     try: api("states/sensor.parking_vision_"+name,{"state":"unavailable","attributes":{"friendly_name":"Vision locale "+name}})
                     except Exception: pass
