@@ -1,4 +1,4 @@
-"""Local-only snapshot detector. No snapshots or identifiers are persisted."""
+"""Local-only snapshot detector. No snapshots or license plates are persisted by the detector; model labels only."""
 import cv2, numpy as np, json, os, time, urllib.request, datetime, logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 cv2.setNumThreads(2)
@@ -47,6 +47,71 @@ def plausible(obj,z,c):
     x1,y1,x2,y2=obj["box"]
     overlap=max(0,min(r,x2)-max(l,x1))*max(0,min(b,y2)-max(t,y1))
     return overlap/((r-l)*(b-t))>=threshold
+# Identity association: exact UniFi plate match plus a newly occupied slot.
+# Keep only model labels and bounding boxes in local state, never plate strings.
+identity_path="/data/parking_models.json"
+try:
+    with open(identity_path) as f: identity_memory=json.load(f)
+except (OSError,ValueError): identity_memory={}
+def box_iou(a,b):
+    if not a or not b: return 0
+    x1,y1,x2,y2=a; l,t,r,bb=b
+    area=max(0,min(r,x2)-max(l,x1))*max(0,min(bb,y2)-max(t,y1))
+    union=(x2-x1)*(y2-y1)+(r-l)*(bb-t)-area
+    return area/union if union>0 else 0
+def merge_identity(name,c,result):
+    if not c.get("identity_events"): return
+    now=time.time()
+    old=identity_memory.get(name,{})
+    current={}
+    used=set(old.get("used",[]))
+    old_slots=old.get("slots",{})
+    for z,o in result.items():
+        if o["status"]!="detected": continue
+        prev=old_slots.get(z,{})
+        if box_iou(prev.get("box"),o.get("box"))>.35:
+            current[z]={**prev,"box":o["box"]}
+            if prev.get("model"):
+                o.update(model=prev["model"],identity_source="unifi_plate")
+        else: current[z]={"box":o["box"],"first":now}
+    unknown=[z for z,v in current.items() if not v.get("model")]
+    # Do not guess if multiple previously unidentified cars are standing here.
+    if len(unknown)==1:
+        z=unknown[0]
+        first=current[z]["first"]
+        models={}
+        for eid in c["identity_events"]:
+            try:
+                e=json.loads(api("states/"+eid))
+                a=e.get("attributes",{})
+                plate="".join(ch for ch in str(a.get("license_plate","")).upper() if ch.isalnum())
+                model=cfg.get("known_plates",{}).get(plate)
+                stamp=datetime.datetime.fromisoformat(e["state"].replace("Z","+00:00")).timestamp()
+                key=eid+":"+e["state"]
+                if model and key not in used and 0<=now-stamp<=900 and stamp>=first-(900 if not old else 120):
+                    models.setdefault(model,[]).append((key,stamp))
+            except Exception:
+                continue
+        if len(models)==1:
+            model,events=next(iter(models.items()))
+            guard=cfg.get("identity_guards",{}).get(model)
+            allowed=True
+            if guard:
+                try:
+                    ss=json.loads(api("states/"+guard["entity"]))
+                    allowed=ss.get("attributes",{}).get("positions",{}).get(guard["zone"],{}).get("status")=="confirmed_empty"
+                except Exception: allowed=False
+            if allowed and not any(v.get("model")==model for v in current.values()):
+                current[z]["model"]=model
+                result[z].update(model=model,identity_source="unifi_plate")
+                used.update(key for key,_ in events)
+    # Once a slot is empty its identity is forgotten; consume old events to avoid reuse.
+    identity_memory[name]={"slots":current,"used":sorted(used)[-80:],"last_scan":now}
+    try:
+        with open(identity_path+".tmp","w") as f: json.dump(identity_memory,f)
+        os.replace(identity_path+".tmp",identity_path)
+    except OSError: logging.warning("Model state could not be saved")
+
 def scan(name,c):
     raw=api("camera_proxy/"+c["entity"]+"?width=960&height=540")
     img=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR)
@@ -85,6 +150,7 @@ def scan(name,c):
                 result[z]={"status":"confirmed_empty","checks":misses[key]}
             else:
                 confirm_again=True
+    merge_identity(name,c,result)
     attributes={"friendly_name":"Vision locale "+name,"icon":"mdi:car-search","positions":result,"objects":objects,"updated_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"source":c["entity"]}
     api("states/sensor.parking_vision_"+name,{"state":str(sum(v["status"]=="detected" for v in result.values())),"attributes":attributes})
     logging.info("%s: %s",name,{k:v["status"] for k,v in result.items()})
