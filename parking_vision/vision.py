@@ -1,0 +1,74 @@
+"""Local-only snapshot detector. No snapshots or identifiers are persisted."""
+import cv2, numpy as np, json, os, time, urllib.request, datetime, logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+cv2.setNumThreads(2)
+cfg=json.loads(json.load(open("/data/options.json"))["configuration"])
+cams=cfg.get("cameras",{})
+if not cams: raise SystemExit("Configure cameras before starting")
+period=max(90,int(cfg.get("interval",300)))
+base="http://supervisor/core/api/"
+token=os.environ["SUPERVISOR_TOKEN"]
+def api(path,data=None):
+    req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+    with urllib.request.urlopen(req,timeout=18) as res: return res.read()
+net=cv2.dnn.readNetFromCaffe("/app/model.prototxt","/app/model.caffemodel")
+classes={7:"car",6:"bus",14:"motorbike"}
+def detect(frame):
+    h,w=frame.shape[:2]
+    net.setInput(cv2.dnn.blobFromImage(frame,0.007843,(300,300),127.5,swapRB=False))
+    result=net.forward()[0,0]
+    boxes=[]; conf=[]; kinds=[]
+    for _,cls,score,x1,y1,x2,y2 in result:
+        if int(cls) not in classes or score<.35: continue
+        x1,y1,x2,y2=np.clip([x1,y1,x2,y2],0,1)
+        if x2-x1<.04 or y2-y1<.05: continue
+        boxes.append([int(x1*w),int(y1*h),int((x2-x1)*w),int((y2-y1)*h)])
+        conf.append(float(score)); kinds.append(classes[int(cls)])
+    out=[]
+    for i in np.asarray(cv2.dnn.NMSBoxes(boxes,conf,.35,.4)).reshape(-1):
+        x,y,bw,bh=boxes[i]
+        out.append({"kind":kinds[i],"confidence":round(conf[i],2),"box":[round(x/w,3),round(y/h,3),round((x+bw)/w,3),round((y+bh)/h,3)]})
+    return out
+def zone_for(obj,zones):
+    x1,y1,x2,y2=obj["box"]
+    # overlap with calibrated image-space regions; one object gets one slot.
+    matches=[]
+    for name,(l,t,r,b) in zones.items():
+        overlap=max(0,min(r,x2)-max(l,x1))*max(0,min(b,y2)-max(t,y1))
+        fraction=overlap/((x2-x1)*(y2-y1))
+        if fraction>.22: matches.append((fraction,name))
+    return max(matches)[1] if matches else None
+def scan(name,c):
+    raw=api("camera_proxy/"+c["entity"]+"?width=960&height=540")
+    img=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR)
+    if img is None: raise ValueError("Invalid snapshot")
+    objects=detect(img)
+    result={k:{"status":"not_detected"} for k in c["zones"]}
+    for obj in objects:
+        z=zone_for(obj,c["zones"])
+        if z and obj["confidence"]>result[z].get("confidence",0):
+            result[z]={"status":"detected",**obj}
+    attributes={"friendly_name":"Vision locale "+name,"icon":"mdi:car-search","positions":result,"objects":objects,"updated_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"source":c["entity"]}
+    api("states/sensor.parking_vision_"+name,{"state":str(sum(v["status"]=="detected" for v in result.values())),"attributes":attributes})
+    logging.info("%s: %s",name,{k:v["status"] for k,v in result.items()})
+seen={}; due={n:0 for n in cams}
+while True:
+    for name,c in cams.items():
+        now=time.monotonic()
+        try:
+            for eid in c.get("events",[]):
+                s=json.loads(api("states/"+eid))
+                value=s["state"]
+                if value not in ("unknown","unavailable") and eid in seen and seen[eid]!=value:
+                    due[name]=min(due[name],now+20)
+                seen[eid]=value
+            if now>=due[name]:
+                due[name]=now+period
+                try: scan(name,c)
+                except Exception:
+                    logging.exception("Snapshot failed: %s",name)
+                    try: api("states/sensor.parking_vision_"+name,{"state":"unavailable","attributes":{"friendly_name":"Vision locale "+name}})
+                    except Exception: pass
+        except Exception:
+            logging.exception("HA event read failed: %s",name)
+    time.sleep(10)
