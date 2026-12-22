@@ -1,7 +1,7 @@
 name: Parking Vision (local)
 slug: parking_vision
 description: Local snapshot vehicle detection with Home Assistant camera entities
-version: "0.1.3"
+version: "0.2.0"
 arch:
   - aarch64
   - amd64
@@ -13,3 +13,7 @@ options:
   configuration: "{}"
 schema:
   configuration: str
+  protect_host: str?
+  protect_username: str?
+  protect_password: password?
+  protect_tls_sha256: str?
