@@ -107,15 +107,40 @@ def merge_identity(name,c,result):
     current={}
     used=set(old.get("used",[]))
     old_slots=old.get("slots",{})
+    # Only an arrival can acquire an identity. A departing car must not
+    # lend its plate to a stationary, unidentified neighbour.
+    recent=0 <= now-old.get("last_scan",0) <= max(660,period*2+30)
     for z,o in result.items():
-        if o["status"]!="detected": continue
-        prev=old_slots.get(z,{})
+        prev=old_slots.get(z,{}) if recent else {}
+        if o["status"]!="detected":
+            # Remember the track during one prompt recheck, never publish a car here.
+            if prev and o["status"]=="not_detected" and not prev.get("missed"):
+                current[z]={**prev,"missed":True}
+            continue
         if box_iou(prev.get("box"),o.get("box"))>.35:
             current[z]={**prev,"box":o["box"]}
+            current[z].pop("missed",None)
             if prev.get("model"):
-                o.update(model=prev["model"],identity_source="unifi_plate")
-        else: current[z]={"box":o["box"],"first":now}
-    unknown=[z for z,v in current.items() if not v.get("model")]
+                o.update(model=prev["model"],identity_source=prev.get("source","unifi_plate"))
+        else:
+            current[z]={"box":o["box"],"first":now}
+    # A verified correction is scoped to the original track, not to the bay.
+    fix=c.get("identity_correction") or {}
+    z=fix.get("zone")
+    track=current.get(z,{})
+    if (fix and track.get("model")==fix.get("previous") and not track.get("missed")
+            and abs(track.get("first",0)-fix["first"])<2 and now<fix["expires"]
+            and box_iou(track.get("box"),fix["box"])>.85
+            and fix["model"] in cfg.get("known_plates",{}).values()):
+        track.update(model=fix["model"],source="verified_track")
+        result[z].update(model=fix["model"],identity_source="verified_track")
+    departed={v.get("model") for key,v in old_slots.items()
+              if current.get(key,{}).get("model")!=v.get("model") or current.get(key,{}).get("missed")}
+    blocked={k:t for k,t in old.get("departures",{}).items() if now-t<900}
+    for model in departed:
+        if model: blocked[model]=now
+    unknown=[z for z,v in current.items() if not v.get("model") and not v.get("missed")
+             and now-v["first"]<=90]
     # Do not guess if multiple previously unidentified cars are standing here.
     if len(unknown)==1:
         z=unknown[0]
@@ -129,7 +154,10 @@ def merge_identity(name,c,result):
                 model=cfg.get("known_plates",{}).get(plate) or registry_models.get(plate)
                 stamp=datetime.datetime.fromisoformat(e["state"].replace("Z","+00:00")).timestamp()
                 key=eid+":"+e["state"]
-                if model and key not in used and 0<=now-stamp<=900 and stamp>=first-(900 if not old else 120):
+                if model and stamp<=blocked.get(model,0)+60:
+                    used.add(key)
+                    continue
+                if model and key not in used and 0<=now-stamp<=450 and first-360<=stamp<=first+90:
                     models.setdefault(model,[]).append((key,stamp))
             except Exception:
                 continue
@@ -147,7 +175,7 @@ def merge_identity(name,c,result):
                 result[z].update(model=model,identity_source="unifi_plate")
                 used.update(key for key,_ in events)
     # Once a slot is empty its identity is forgotten; consume old events to avoid reuse.
-    identity_memory[name]={"slots":current,"used":sorted(used)[-80:],"last_scan":now}
+    identity_memory[name]={"slots":current,"departures":blocked,"used":sorted(used,key=lambda k:k.split(":",1)[-1])[-80:],"last_scan":now}
     try:
         with open(identity_path+".tmp","w") as f: json.dump(identity_memory,f)
         os.replace(identity_path+".tmp",identity_path)
